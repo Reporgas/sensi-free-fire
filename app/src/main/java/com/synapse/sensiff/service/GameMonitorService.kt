@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.synapse.sensiff.MainActivity
 import com.synapse.sensiff.SynapseSensiFFApp
@@ -25,11 +26,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/**
- * Keeps the active snapshot protected and offers:
- * 1) One-tap "REVERSE AGORA" directly from the notification shade.
- * 2) Automatic Reverse when Free Fire / Free Fire MAX is closed or minimized for >15 seconds.
- */
 class GameMonitorService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -50,8 +46,7 @@ class GameMonitorService : Service() {
         when (intent?.action) {
             ACTION_REVERSE_NOW -> {
                 scope.launch {
-                    shizukuManager.bindServiceIfReady()
-                    delay(350)
+                    shizukuManager.awaitBind(timeoutMs = 2000L)
                     engine.reverseToSnapshot()
                     stopSelf()
                 }
@@ -96,6 +91,7 @@ class GameMonitorService : Service() {
                     if (leftGameSince == 0L) {
                         leftGameSince = now
                     } else if (now - leftGameSince >= 15_000L) {
+                        shizukuManager.awaitBind(timeoutMs = 2000L)
                         engine.reverseToSnapshot()
                         stopSelf()
                         break
@@ -169,15 +165,22 @@ class GameMonitorService : Service() {
             val intent = Intent(context, GameMonitorService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.w("GameMonitorService", "Unable to start foreground service", e)
             }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, GameMonitorService::class.java))
+            try {
+                context.stopService(Intent(context, GameMonitorService::class.java))
+            } catch (_: Exception) {
+            }
         }
     }
 }
