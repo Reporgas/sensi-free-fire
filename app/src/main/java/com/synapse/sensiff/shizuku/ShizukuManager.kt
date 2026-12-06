@@ -2,6 +2,7 @@ package com.synapse.sensiff.shizuku
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
@@ -23,16 +24,57 @@ class ShizukuManager(private val context: Context) {
     private val _isBound = MutableStateFlow(false)
     val isBound: StateFlow<Boolean> = _isBound
 
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError
+
+    /** Called whenever the Shizuku binder arrives or dies, so the UI can refresh. */
+    var onStateChanged: (() -> Unit)? = null
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             shellService = IShellUserService.Stub.asInterface(service)
             _isBound.value = shellService != null
+            _lastError.value = null
+            onStateChanged?.invoke()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             shellService = null
             _isBound.value = false
+            onStateChanged?.invoke()
         }
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        bindServiceIfReady()
+        onStateChanged?.invoke()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        shellService = null
+        _isBound.value = false
+        onStateChanged?.invoke()
+    }
+
+    init {
+        try {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Removes the binder listeners and unbinds the user service. Call from onCleared. */
+    fun release() {
+        try {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+        } catch (_: Throwable) {
+        }
+        try {
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+        } catch (_: Throwable) {
+        }
+        unbindService()
     }
 
     private val userServiceArgs by lazy {
@@ -41,7 +83,8 @@ class ShizukuManager(private val context: Context) {
         )
             .daemon(false)
             .processNameSuffix("synapse_shell")
-            .debuggable(BuildConfig.DEBUG)
+            .debuggable(false)
+            .tag("synapse_shell")
             .version(BuildConfig.VERSION_CODE)
     }
 
@@ -79,6 +122,46 @@ class ShizukuManager(private val context: Context) {
             }
         } catch (e: Throwable) {
             Log.w("ShizukuManager", "Failed to request Shizuku permission", e)
+        }
+    }
+
+    /**
+     * One-tap Shizuku connect flow, driven by the UI button:
+     * - Shizuku not running: opens the Shizuku app so the user can start it.
+     * - Running without permission: requests the runtime permission.
+     * - Running with permission: forces a fresh bind of the user service.
+     * Any failure is recorded in [lastError] for the UI to show.
+     */
+    fun connectOrRequestPermission() {
+        try {
+            when {
+                !isShizukuRunning() -> {
+                    val intent = context.packageManager
+                        .getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                    if (intent != null) {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                        _lastError.value = "Abra o Shizuku e toque em Iniciar"
+                    } else {
+                        _lastError.value = "Shizuku não instalado — instale na Play Store"
+                    }
+                }
+                !isPermissionGranted() -> {
+                    Shizuku.requestPermission(1001)
+                }
+                else -> {
+                    try {
+                        unbindService()
+                        Shizuku.bindUserService(userServiceArgs, serviceConnection)
+                    } catch (e: Throwable) {
+                        _lastError.value = e.message ?: "Falha ao conectar ao serviço Shizuku"
+                        Log.e("ShizukuManager", "Failed to rebind Shizuku UserService", e)
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            _lastError.value = e.message ?: "Falha ao conectar ao Shizuku"
+            Log.e("ShizukuManager", "connectOrRequestPermission failed", e)
         }
     }
 
