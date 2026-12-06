@@ -15,12 +15,14 @@ import com.synapse.sensiff.model.SystemSnapshot
 import com.synapse.sensiff.shizuku.ShizukuManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Core engine that:
  * 1) Captures an immutable exact snapshot of the device BEFORE touching any setting.
- * 2) Applies Layer 1 (Native Android) and Layer 2 (Shizuku/ADB) Free Fire optimizations.
+ * 2) Applies Layer 1 (Native Android) and Layer 2 (Shizuku/ADB) Free Fire optimizations,
+ *    converting Free Fire's "Menor Largura (dp)" accurately into `wm density`.
  * 3) Restores ONLY the modified settings back to their EXACT pre-boost values on Reverse.
  */
 class SystemTweakEngine(
@@ -37,7 +39,6 @@ class SystemTweakEngine(
         val existingSnapshot = repository.getSnapshot()
 
         // CRITICAL GUARDRAIL: Only capture a fresh snapshot if Sensi Mode is NOT already active.
-        // If the user tweaks sliders while active and clicks Apply again, keep the original pre-boost values!
         var snapshot = if (existingSnapshot.isActive) {
             existingSnapshot
         } else {
@@ -81,7 +82,7 @@ class SystemTweakEngine(
                     Settings.System.putInt(contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, timeoutMs)
                     snapshot = snapshot.copy(modifiedScreenTimeout = true)
                     applied.add("Tempo de tela estendido para ${config.screenTimeoutMinutes} min")
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     warnings.add("Não foi possível ajustar o tempo de tela")
                 }
             }
@@ -134,16 +135,19 @@ class SystemTweakEngine(
 
         if (config.enableDpi) {
             if (shizukuReady) {
-                val safeDpi = config.targetDpi.coerceIn(320, 960)
-                val res = shizuku.runShell("wm density $safeDpi")
+                val targetDensityDpi = smallestWidthDpToDensityDpi(
+                    smallestWidthPx = snapshot.originalScreenSmallestPx,
+                    targetSmallestWidthDp = config.targetSmallestWidthDp
+                )
+                val res = shizuku.runShell("wm density $targetDensityDpi")
                 if (res != null) {
                     snapshot = snapshot.copy(modifiedDpi = true)
-                    applied.add("DPI alterada para $safeDpi (original preservada no snapshot)")
+                    applied.add("Menor Largura aplicada: ${config.targetSmallestWidthDp} dp (wm density $targetDensityDpi)")
                 } else {
-                    warnings.add("Falha ao aplicar DPI via Shizuku")
+                    warnings.add("Falha ao aplicar Menor Largura via Shizuku")
                 }
             } else {
-                warnings.add("Ative o Shizuku para aplicar DPI (${config.targetDpi})")
+                warnings.add("Ative o Shizuku para aplicar Menor Largura (${config.targetSmallestWidthDp} dp)")
             }
         }
 
@@ -315,17 +319,18 @@ class SystemTweakEngine(
 
         if (snapshot.modifiedDpi) {
             if (shizukuReady) {
-                // EXACT RESTORE: If the user already used a custom DPI before clicking boost, restore THAT custom DPI.
-                // Only call `wm density reset` if there was NO override before clicking boost!
                 if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
                     shizuku.runShell("wm density reset")
-                    restored.add("DPI restaurada para a densidade original (${snapshot.originalPhysicalDpi})")
+                    val origDp = densityDpiToSmallestWidthDp(snapshot.originalScreenSmallestPx, snapshot.originalPhysicalDpi)
+                    restored.add("Menor Largura restaurada para o padrão anterior (~${origDp} dp / ${snapshot.originalPhysicalDpi} dpi)")
                 } else {
                     shizuku.runShell("wm density ${snapshot.originalOverrideDpi}")
-                    restored.add("DPI restaurada para sua DPI customizada anterior (${snapshot.originalOverrideDpi})")
+                    val origCustomDpi = snapshot.originalOverrideDpi.toIntOrNull() ?: snapshot.originalPhysicalDpi
+                    val origDp = densityDpiToSmallestWidthDp(snapshot.originalScreenSmallestPx, origCustomDpi)
+                    restored.add("Menor Largura restaurada para sua configuração customizada anterior (~${origDp} dp / ${snapshot.originalOverrideDpi} dpi)")
                 }
             } else {
-                warnings.add("Shizuku desconectado: reconecte para restaurar a DPI anterior")
+                warnings.add("Shizuku desconectado: reconecte para restaurar a Menor Largura anterior")
             }
         }
 
@@ -358,7 +363,6 @@ class SystemTweakEngine(
             restored.add("Android Game Mode devolvido ao modo padrão")
         }
 
-        // Only clear snapshot if there are no Shizuku-blocked DPI restores pending
         val blockedDpiRestore = snapshot.modifiedDpi && !shizukuReady
         if (!blockedDpiRestore) {
             repository.clearActiveSnapshot()
@@ -366,7 +370,7 @@ class SystemTweakEngine(
 
         OperationReport(
             success = !blockedDpiRestore,
-            title = if (!blockedDpiRestore) "Reverse concluído: tudo voltou exatamente como estava" else "Reverse parcial (reconecte o Shizuku para restaurar a DPI)",
+            title = if (!blockedDpiRestore) "Reverse concluído: tudo voltou exatamente como estava" else "Reverse parcial (reconecte o Shizuku para restaurar a Menor Largura)",
             details = restored,
             warnings = warnings
         )
@@ -391,7 +395,9 @@ class SystemTweakEngine(
         val ringVol = audioManager.getStreamVolume(AudioManager.STREAM_RING)
         val notifVol = audioManager.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
 
-        var physicalDpi = context.resources.displayMetrics.densityDpi
+        val dm = context.resources.displayMetrics
+        var smallestPx = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(360)
+        var physicalDpi = dm.densityDpi
         var overrideDpi = SETTING_UNSET_SENTINEL
         var pointerSpeed = SETTING_UNSET_SENTINEL
         var winAnim = SETTING_UNSET_SENTINEL
@@ -402,6 +408,9 @@ class SystemTweakEngine(
         var longPress = SETTING_UNSET_SENTINEL
 
         if (shizuku.isBound.value) {
+            val sizeOutput = shizuku.runShell("wm size").orEmpty()
+            smallestPx = parseWmSizeSmallestPx(sizeOutput, smallestPx)
+
             val densityOutput = shizuku.runShell("wm density").orEmpty()
             val parsed = parseWmDensity(densityOutput, physicalDpi)
             physicalDpi = parsed.first
@@ -427,6 +436,7 @@ class SystemTweakEngine(
             originalRingVolume = ringVol,
             originalNotificationVolume = notifVol,
             originalAutoRotate = autoRotate,
+            originalScreenSmallestPx = smallestPx,
             originalPhysicalDpi = physicalDpi,
             originalOverrideDpi = overrideDpi,
             originalPointerSpeed = pointerSpeed,
@@ -457,10 +467,60 @@ class SystemTweakEngine(
     }
 
     companion object {
+        const val MIN_SAFE_DENSITY_DPI = 160
+        const val MAX_SAFE_DENSITY_DPI = 640
+
+        /**
+         * Converts Free Fire "Menor Largura (dp)" (smallestScreenWidthDp) into the inverse
+         * Android `wm density` DPI value, clamped to safe bounds so the screen stays usable.
+         * Example: 1080px screen + 600dp target -> (1080 * 160) / 600 = 288 dpi.
+         */
+        fun smallestWidthDpToDensityDpi(smallestWidthPx: Int, targetSmallestWidthDp: Int): Int {
+            val safePx = smallestWidthPx.coerceAtLeast(360)
+            val safeDp = targetSmallestWidthDp.coerceIn(320, 960)
+            return ((safePx * 160f) / safeDp).roundToInt()
+                .coerceIn(MIN_SAFE_DENSITY_DPI, MAX_SAFE_DENSITY_DPI)
+        }
+
+        /**
+         * Converts an Android `wm density` DPI value back into Menor Largura (dp).
+         */
+        fun densityDpiToSmallestWidthDp(smallestWidthPx: Int, densityDpi: Int): Int {
+            val safePx = smallestWidthPx.coerceAtLeast(360)
+            val safeDpi = densityDpi.coerceAtLeast(120)
+            return ((safePx * 160f) / safeDpi).roundToInt()
+        }
+
+        /**
+         * Parses `wm size` output such as:
+         * "Physical size: 1080x2400"
+         * "Override size: 1080x2400"
+         * Returns the smaller side in pixels (portrait width).
+         */
+        fun parseWmSizeSmallestPx(output: String, fallbackPx: Int): Int {
+            var resolved = fallbackPx
+            output.lines().forEach { line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("Physical size:", ignoreCase = true) ||
+                    trimmed.startsWith("Override size:", ignoreCase = true)
+                ) {
+                    val dims = trimmed.substringAfter(":").trim().lowercase().split("x")
+                    if (dims.size == 2) {
+                        val w = dims[0].trim().toIntOrNull()
+                        val h = dims[1].trim().toIntOrNull()
+                        if (w != null && h != null && w > 0 && h > 0) {
+                            resolved = min(w, h)
+                        }
+                    }
+                }
+            }
+            return resolved
+        }
+
         /**
          * Parses `wm density` output such as:
          * "Physical density: 420"
-         * "Override density: 480"
+         * "Override density: 320"
          */
         fun parseWmDensity(output: String, fallbackPhysical: Int): Pair<Int, String> {
             var physical = fallbackPhysical
