@@ -1,0 +1,3 @@
+-keep class com.synapse.sensiff.IShellUserService { *; }
+-keep class com.synapse.sensiff.IShellUserService$** { *; }
+-keep class com.synapse.sensiff.shizuku.ShellUserService { *; }
