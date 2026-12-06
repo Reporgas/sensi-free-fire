@@ -4,11 +4,12 @@ import android.util.Log
 import com.synapse.sensiff.IShellUserService
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
  * Executed inside the Shizuku privileged shell process (UID 2000 / ADB) without Root.
- * Only executes allowlisted system settings commands.
+ * Enforces strict regex allowlisting and process timeouts so arbitrary shell commands are impossible.
  */
 class ShellUserService : IShellUserService.Stub() {
 
@@ -21,11 +22,14 @@ class ShellUserService : IShellUserService.Stub() {
             val process = ProcessBuilder("sh", "-c", trimmed)
                 .redirectErrorStream(true)
                 .start()
-            val output = BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                reader.readText()
+            val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return "ERROR: Shell command timed out"
             }
-            process.waitFor()
-            output.trim()
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                reader.readText().trim()
+            }
         } catch (e: Exception) {
             Log.e("ShellUserService", "Command failed: $trimmed", e)
             "ERROR: ${e.message}"
@@ -36,23 +40,22 @@ class ShellUserService : IShellUserService.Stub() {
         exitProcess(0)
     }
 
-    private fun isCommandAllowed(cmd: String): Boolean {
-        val safePrefixes = listOf(
-            "wm density",
-            "settings get system ",
-            "settings put system ",
-            "settings delete system ",
-            "settings get global ",
-            "settings put global ",
-            "settings delete global ",
-            "settings get secure ",
-            "settings put secure ",
-            "settings delete secure ",
-            "cmd game mode "
+    companion object {
+        private const val COMMAND_TIMEOUT_SECONDS = 5L
+
+        private val ALLOWED_PATTERNS = listOf(
+            Regex("^wm size$"),
+            Regex("^wm density$"),
+            Regex("^wm density reset$"),
+            Regex("^wm density \\d{3}$"),
+            Regex("^settings (get|delete) (system|global|secure) [a-zA-Z0-9_]+$"),
+            Regex("^settings put (system|global|secure) [a-zA-Z0-9_]+ -?[a-zA-Z0-9._]+$"),
+            Regex("^cmd game mode (performance|standard) com\\.dts\\.freefire(th|max)$")
         )
-        if (cmd.contains(";") || cmd.contains("&&") || cmd.contains("||") || cmd.contains("|") || cmd.contains("`")) {
-            return false
+
+        fun isCommandAllowed(cmd: String): Boolean {
+            if (cmd.isEmpty() || cmd.contains('\n') || cmd.contains('\r')) return false
+            return ALLOWED_PATTERNS.any { it.matches(cmd) }
         }
-        return safePrefixes.any { cmd.startsWith(it) }
     }
 }

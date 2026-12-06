@@ -11,7 +11,9 @@ import com.synapse.sensiff.IShellUserService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 
 class ShizukuManager(private val context: Context) {
@@ -87,6 +89,15 @@ class ShizukuManager(private val context: Context) {
         } catch (e: Throwable) {
             Log.e("ShizukuManager", "Failed to bind Shizuku UserService", e)
         }
+    }
+
+    suspend fun awaitBind(timeoutMs: Long = 2000L): Boolean {
+        if (_isBound.value) return true
+        if (!isPermissionGranted()) return false
+        bindServiceIfReady()
+        return withTimeoutOrNull(timeoutMs) {
+            isBound.first { it }
+        } ?: false
     }
 
     fun unbindService() {
