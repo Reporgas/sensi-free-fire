@@ -1,0 +1,485 @@
+package com.synapse.sensiff.engine
+
+import android.app.NotificationManager
+import android.content.Context
+import android.media.AudioManager
+import android.os.Build
+import android.provider.Settings
+import com.synapse.sensiff.data.SnapshotRepository
+import com.synapse.sensiff.model.BoostConfig
+import com.synapse.sensiff.model.FREE_FIRE_MAX_PKG
+import com.synapse.sensiff.model.FREE_FIRE_PKG
+import com.synapse.sensiff.model.OperationReport
+import com.synapse.sensiff.model.SETTING_UNSET_SENTINEL
+import com.synapse.sensiff.model.SystemSnapshot
+import com.synapse.sensiff.shizuku.ShizukuManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+/**
+ * Core engine that:
+ * 1) Captures an immutable exact snapshot of the device BEFORE touching any setting.
+ * 2) Applies Layer 1 (Native Android) and Layer 2 (Shizuku/ADB) Free Fire optimizations.
+ * 3) Restores ONLY the modified settings back to their EXACT pre-boost values on Reverse.
+ */
+class SystemTweakEngine(
+    private val context: Context,
+    private val repository: SnapshotRepository,
+    private val shizuku: ShizukuManager
+) {
+
+    private val contentResolver = context.contentResolver
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    suspend fun applyBoost(config: BoostConfig): OperationReport = withContext(Dispatchers.IO) {
+        val existingSnapshot = repository.getSnapshot()
+
+        // CRITICAL GUARDRAIL: Only capture a fresh snapshot if Sensi Mode is NOT already active.
+        // If the user tweaks sliders while active and clicks Apply again, keep the original pre-boost values!
+        var snapshot = if (existingSnapshot.isActive) {
+            existingSnapshot
+        } else {
+            captureCurrentSnapshot()
+        }
+
+        val applied = mutableListOf<String>()
+        val warnings = mutableListOf<String>()
+
+        // ---------------- LAYER 1: NATIVE ANDROID SETTINGS ----------------
+        val canWrite = Settings.System.canWrite(context)
+
+        if (config.enableBrightness) {
+            if (canWrite) {
+                try {
+                    val targetBrightness = ((config.brightnessPercent.coerceIn(10, 100) / 100f) * 255f).roundToInt()
+                    Settings.System.putInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                    )
+                    Settings.System.putInt(
+                        contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS,
+                        targetBrightness
+                    )
+                    snapshot = snapshot.copy(modifiedBrightness = true)
+                    applied.add("Brilho fixado em ${config.brightnessPercent}% (auto-brilho pausado)")
+                } catch (e: Exception) {
+                    warnings.add("Não foi possível ajustar o brilho: ${e.message}")
+                }
+            } else {
+                warnings.add("Permissão 'Modificar configurações do sistema' pendente para brilho")
+            }
+        }
+
+        if (config.enableScreenTimeout) {
+            if (canWrite) {
+                try {
+                    val timeoutMs = config.screenTimeoutMinutes.coerceIn(1, 30) * 60 * 1000
+                    Settings.System.putInt(contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, timeoutMs)
+                    snapshot = snapshot.copy(modifiedScreenTimeout = true)
+                    applied.add("Tempo de tela estendido para ${config.screenTimeoutMinutes} min")
+                } catch (e: Exception) {
+                    warnings.add("Não foi possível ajustar o tempo de tela")
+                }
+            }
+        }
+
+        if (config.lockAutoRotate) {
+            if (canWrite) {
+                try {
+                    Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+                    snapshot = snapshot.copy(modifiedAutoRotate = true)
+                    applied.add("Rotação automática travada durante a partida")
+                } catch (_: Exception) {
+                    warnings.add("Não foi possível travar rotação automática")
+                }
+            }
+        }
+
+        if (config.enableDnd) {
+            if (notificationManager.isNotificationPolicyAccessGranted) {
+                try {
+                    notificationManager.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                    snapshot = snapshot.copy(modifiedDnd = true)
+                    applied.add("Não Perturbe ativado (sem pop-ups atrapalhando)")
+                } catch (_: Exception) {
+                    warnings.add("Falha ao ativar Não Perturbe")
+                }
+            } else {
+                warnings.add("Permissão 'Não Perturbe' pendente")
+            }
+        }
+
+        if (config.enableAudioBoost) {
+            try {
+                val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val targetMusic = ((config.mediaVolumePercent.coerceIn(0, 100) / 100f) * maxMusic).roundToInt()
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
+                if (config.muteRingAndNotifications) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
+                    audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+                }
+                snapshot = snapshot.copy(modifiedAudio = true)
+                applied.add("Áudio de jogo em ${config.mediaVolumePercent}%${if (config.muteRingAndNotifications) " (toques silenciados)" else ""}")
+            } catch (_: Exception) {
+                warnings.add("Ajuste de áudio bloqueado pelo sistema (verifique Não Perturbe)")
+            }
+        }
+
+        // ---------------- LAYER 2: SHIZUKU / ADB SYSTEM TWEAKS ----------------
+        val shizukuReady = shizuku.isBound.value
+
+        if (config.enableDpi) {
+            if (shizukuReady) {
+                val safeDpi = config.targetDpi.coerceIn(320, 960)
+                val res = shizuku.runShell("wm density $safeDpi")
+                if (res != null) {
+                    snapshot = snapshot.copy(modifiedDpi = true)
+                    applied.add("DPI alterada para $safeDpi (original preservada no snapshot)")
+                } else {
+                    warnings.add("Falha ao aplicar DPI via Shizuku")
+                }
+            } else {
+                warnings.add("Ative o Shizuku para aplicar DPI (${config.targetDpi})")
+            }
+        }
+
+        if (config.enablePointerSpeed) {
+            if (shizukuReady) {
+                val safeSpeed = config.pointerSpeed.coerceIn(-7, 7)
+                val res = shizuku.runShell("settings put system pointer_speed $safeSpeed")
+                if (res != null) {
+                    snapshot = snapshot.copy(modifiedPointerSpeed = true)
+                    applied.add("Velocidade do ponteiro ajustada para $safeSpeed")
+                }
+            } else {
+                warnings.add("Ative o Shizuku para alterar velocidade do ponteiro")
+            }
+        }
+
+        if (config.enableAnimations) {
+            if (shizukuReady) {
+                val scaleStr = config.animationScale.coerceIn(0f, 1f).toString()
+                val r1 = shizuku.runShell("settings put global window_animation_scale $scaleStr")
+                val r2 = shizuku.runShell("settings put global transition_animation_scale $scaleStr")
+                val r3 = shizuku.runShell("settings put global animator_duration_scale $scaleStr")
+                if (r1 != null && r2 != null && r3 != null) {
+                    snapshot = snapshot.copy(modifiedAnimations = true)
+                    applied.add("Escalas de animação ajustadas para ${scaleStr}x")
+                }
+            } else {
+                warnings.add("Ative o Shizuku para zerar animações do sistema")
+            }
+        }
+
+        if (config.enableRefreshRate) {
+            if (shizukuReady) {
+                val hz = config.targetRefreshHz.coerceIn(60, 144).toFloat().toString()
+                val r1 = shizuku.runShell("settings put system min_refresh_rate $hz")
+                val r2 = shizuku.runShell("settings put system peak_refresh_rate $hz")
+                if (r1 != null && r2 != null) {
+                    snapshot = snapshot.copy(modifiedRefreshRate = true)
+                    applied.add("Taxa de atualização travada em ${config.targetRefreshHz}Hz")
+                }
+            } else {
+                warnings.add("Ative o Shizuku para forçar ${config.targetRefreshHz}Hz")
+            }
+        }
+
+        if (config.enableLongPress) {
+            if (shizukuReady) {
+                val ms = config.longPressTimeoutMs.coerceIn(150, 500)
+                val res = shizuku.runShell("settings put secure long_press_timeout $ms")
+                if (res != null) {
+                    snapshot = snapshot.copy(modifiedLongPress = true)
+                    applied.add("Atraso ao manter pressionado reduzido para ${ms}ms")
+                }
+            } else {
+                warnings.add("Ative o Shizuku para ajustar atraso de toque")
+            }
+        }
+
+        if (config.enableGameModePerformance && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (shizukuReady) {
+                shizuku.runShell("cmd game mode performance $FREE_FIRE_PKG")
+                shizuku.runShell("cmd game mode performance $FREE_FIRE_MAX_PKG")
+                snapshot = snapshot.copy(modifiedGameMode = true)
+                applied.add("Android Game Mode Performance ativado para FF / FF MAX")
+            }
+        }
+
+        if (applied.isNotEmpty()) {
+            snapshot = snapshot.copy(
+                isActive = true,
+                capturedAtMillis = if (existingSnapshot.isActive) existingSnapshot.capturedAtMillis else System.currentTimeMillis()
+            )
+            repository.saveSnapshot(snapshot)
+        }
+
+        OperationReport(
+            success = applied.isNotEmpty(),
+            title = if (applied.isNotEmpty()) "Modo Sensi ativado com Snapshot protegido" else "Nenhum ajuste pôde ser aplicado",
+            details = applied,
+            warnings = warnings
+        )
+    }
+
+    /**
+     * Exact REVERSE: Restores ONLY the settings modified by SynapseSensiFF back to the exact values
+     * captured right before the user clicked "Ativar Modo Sensi". Never performs a factory reset.
+     */
+    suspend fun reverseToSnapshot(): OperationReport = withContext(Dispatchers.IO) {
+        val snapshot = repository.getSnapshot()
+        if (!snapshot.isActive) {
+            return@withContext OperationReport(
+                success = false,
+                title = "Nenhum snapshot ativo para reverter",
+                details = listOf("Seu aparelho já está com as configurações normais.")
+            )
+        }
+
+        val restored = mutableListOf<String>()
+        val warnings = mutableListOf<String>()
+        val canWrite = Settings.System.canWrite(context)
+
+        // ---------------- RESTORE LAYER 1 ----------------
+        if (snapshot.modifiedBrightness && canWrite) {
+            try {
+                Settings.System.putInt(
+                    contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    snapshot.originalBrightnessMode
+                )
+                Settings.System.putInt(
+                    contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    snapshot.originalBrightness
+                )
+                restored.add("Brilho e modo automático devolvidos ao estado exato anterior")
+            } catch (_: Exception) {
+                warnings.add("Falha ao restaurar brilho")
+            }
+        }
+
+        if (snapshot.modifiedScreenTimeout && canWrite) {
+            try {
+                Settings.System.putInt(
+                    contentResolver,
+                    Settings.System.SCREEN_OFF_TIMEOUT,
+                    snapshot.originalScreenTimeoutMs
+                )
+                restored.add("Tempo de tela restaurado (${snapshot.originalScreenTimeoutMs / 1000}s)")
+            } catch (_: Exception) {
+                warnings.add("Falha ao restaurar tempo de tela")
+            }
+        }
+
+        if (snapshot.modifiedAutoRotate && canWrite) {
+            try {
+                Settings.System.putInt(
+                    contentResolver,
+                    Settings.System.ACCELEROMETER_ROTATION,
+                    snapshot.originalAutoRotate
+                )
+                restored.add("Rotação automática restaurada")
+            } catch (_: Exception) {
+                warnings.add("Falha ao restaurar rotação")
+            }
+        }
+
+        if (snapshot.modifiedDnd && notificationManager.isNotificationPolicyAccessGranted) {
+            try {
+                notificationManager.setInterruptionFilter(snapshot.originalDndFilter)
+                restored.add("Modo Não Perturbe devolvido ao estado anterior")
+            } catch (_: Exception) {
+                warnings.add("Falha ao restaurar Não Perturbe")
+            }
+        }
+
+        if (snapshot.modifiedAudio) {
+            try {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, snapshot.originalMusicVolume, 0)
+                audioManager.setStreamVolume(AudioManager.STREAM_RING, snapshot.originalRingVolume, 0)
+                audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, snapshot.originalNotificationVolume, 0)
+                restored.add("Volumes de mídia, toque e notificação restaurados")
+            } catch (_: Exception) {
+                warnings.add("Falha ao restaurar volumes")
+            }
+        }
+
+        // ---------------- RESTORE LAYER 2 ----------------
+        val shizukuReady = shizuku.isBound.value
+
+        if (snapshot.modifiedDpi) {
+            if (shizukuReady) {
+                // EXACT RESTORE: If the user already used a custom DPI before clicking boost, restore THAT custom DPI.
+                // Only call `wm density reset` if there was NO override before clicking boost!
+                if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
+                    shizuku.runShell("wm density reset")
+                    restored.add("DPI restaurada para a densidade original (${snapshot.originalPhysicalDpi})")
+                } else {
+                    shizuku.runShell("wm density ${snapshot.originalOverrideDpi}")
+                    restored.add("DPI restaurada para sua DPI customizada anterior (${snapshot.originalOverrideDpi})")
+                }
+            } else {
+                warnings.add("Shizuku desconectado: reconecte para restaurar a DPI anterior")
+            }
+        }
+
+        if (snapshot.modifiedPointerSpeed && shizukuReady) {
+            restoreShellSetting("system", "pointer_speed", snapshot.originalPointerSpeed)
+            restored.add("Velocidade do ponteiro restaurada")
+        }
+
+        if (snapshot.modifiedAnimations && shizukuReady) {
+            restoreShellSetting("global", "window_animation_scale", snapshot.originalWindowAnimScale)
+            restoreShellSetting("global", "transition_animation_scale", snapshot.originalTransitionAnimScale)
+            restoreShellSetting("global", "animator_duration_scale", snapshot.originalAnimatorDurationScale)
+            restored.add("Escalas de animação devolvidas exatamente ao padrão anterior")
+        }
+
+        if (snapshot.modifiedRefreshRate && shizukuReady) {
+            restoreShellSetting("system", "min_refresh_rate", snapshot.originalMinRefreshRate)
+            restoreShellSetting("system", "peak_refresh_rate", snapshot.originalPeakRefreshRate)
+            restored.add("Taxa de atualização da tela restaurada")
+        }
+
+        if (snapshot.modifiedLongPress && shizukuReady) {
+            restoreShellSetting("secure", "long_press_timeout", snapshot.originalLongPressTimeout)
+            restored.add("Atraso ao manter pressionado restaurado")
+        }
+
+        if (snapshot.modifiedGameMode && shizukuReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            shizuku.runShell("cmd game mode standard $FREE_FIRE_PKG")
+            shizuku.runShell("cmd game mode standard $FREE_FIRE_MAX_PKG")
+            restored.add("Android Game Mode devolvido ao modo padrão")
+        }
+
+        // Only clear snapshot if there are no Shizuku-blocked DPI restores pending
+        val blockedDpiRestore = snapshot.modifiedDpi && !shizukuReady
+        if (!blockedDpiRestore) {
+            repository.clearActiveSnapshot()
+        }
+
+        OperationReport(
+            success = !blockedDpiRestore,
+            title = if (!blockedDpiRestore) "Reverse concluído: tudo voltou exatamente como estava" else "Reverse parcial (reconecte o Shizuku para restaurar a DPI)",
+            details = restored,
+            warnings = warnings
+        )
+    }
+
+    private suspend fun captureCurrentSnapshot(): SystemSnapshot {
+        val brightness = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+        val brightnessMode = Settings.System.getInt(
+            contentResolver,
+            Settings.System.SCREEN_BRIGHTNESS_MODE,
+            Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+        )
+        val timeoutMs = Settings.System.getInt(contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, 60000)
+        val autoRotate = Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 1)
+        val dndFilter = if (notificationManager.isNotificationPolicyAccessGranted) {
+            notificationManager.currentInterruptionFilter
+        } else {
+            NotificationManager.INTERRUPTION_FILTER_ALL
+        }
+
+        val musicVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val ringVol = audioManager.getStreamVolume(AudioManager.STREAM_RING)
+        val notifVol = audioManager.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+
+        var physicalDpi = context.resources.displayMetrics.densityDpi
+        var overrideDpi = SETTING_UNSET_SENTINEL
+        var pointerSpeed = SETTING_UNSET_SENTINEL
+        var winAnim = SETTING_UNSET_SENTINEL
+        var transAnim = SETTING_UNSET_SENTINEL
+        var durAnim = SETTING_UNSET_SENTINEL
+        var minHz = SETTING_UNSET_SENTINEL
+        var peakHz = SETTING_UNSET_SENTINEL
+        var longPress = SETTING_UNSET_SENTINEL
+
+        if (shizuku.isBound.value) {
+            val densityOutput = shizuku.runShell("wm density").orEmpty()
+            val parsed = parseWmDensity(densityOutput, physicalDpi)
+            physicalDpi = parsed.first
+            overrideDpi = parsed.second
+
+            pointerSpeed = readShellSetting("system", "pointer_speed")
+            winAnim = readShellSetting("global", "window_animation_scale")
+            transAnim = readShellSetting("global", "transition_animation_scale")
+            durAnim = readShellSetting("global", "animator_duration_scale")
+            minHz = readShellSetting("system", "min_refresh_rate")
+            peakHz = readShellSetting("system", "peak_refresh_rate")
+            longPress = readShellSetting("secure", "long_press_timeout")
+        }
+
+        return SystemSnapshot(
+            isActive = false,
+            capturedAtMillis = System.currentTimeMillis(),
+            originalBrightness = brightness,
+            originalBrightnessMode = brightnessMode,
+            originalScreenTimeoutMs = timeoutMs,
+            originalDndFilter = dndFilter,
+            originalMusicVolume = musicVol,
+            originalRingVolume = ringVol,
+            originalNotificationVolume = notifVol,
+            originalAutoRotate = autoRotate,
+            originalPhysicalDpi = physicalDpi,
+            originalOverrideDpi = overrideDpi,
+            originalPointerSpeed = pointerSpeed,
+            originalWindowAnimScale = winAnim,
+            originalTransitionAnimScale = transAnim,
+            originalAnimatorDurationScale = durAnim,
+            originalMinRefreshRate = minHz,
+            originalPeakRefreshRate = peakHz,
+            originalLongPressTimeout = longPress
+        )
+    }
+
+    private suspend fun readShellSetting(namespace: String, key: String): String {
+        val raw = shizuku.runShell("settings get $namespace $key")?.trim()
+        return if (raw.isNullOrEmpty() || raw.equals("null", ignoreCase = true)) {
+            SETTING_UNSET_SENTINEL
+        } else {
+            raw
+        }
+    }
+
+    private suspend fun restoreShellSetting(namespace: String, key: String, originalValue: String) {
+        if (originalValue == SETTING_UNSET_SENTINEL) {
+            shizuku.runShell("settings delete $namespace $key")
+        } else {
+            shizuku.runShell("settings put $namespace $key $originalValue")
+        }
+    }
+
+    companion object {
+        /**
+         * Parses `wm density` output such as:
+         * "Physical density: 420"
+         * "Override density: 480"
+         */
+        fun parseWmDensity(output: String, fallbackPhysical: Int): Pair<Int, String> {
+            var physical = fallbackPhysical
+            var overrideVal = SETTING_UNSET_SENTINEL
+            output.lines().forEach { line ->
+                val trimmed = line.trim()
+                when {
+                    trimmed.startsWith("Physical density:", ignoreCase = true) -> {
+                        trimmed.substringAfter(":").trim().toIntOrNull()?.let { physical = it }
+                    }
+                    trimmed.startsWith("Override density:", ignoreCase = true) -> {
+                        val candidate = trimmed.substringAfter(":").trim()
+                        if (candidate.toIntOrNull() != null) {
+                            overrideVal = candidate
+                        }
+                    }
+                }
+            }
+            return Pair(physical, overrideVal)
+        }
+    }
+}
