@@ -8,10 +8,16 @@ const val SETTING_UNSET_SENTINEL = "__SYNAPSE_UNSET__"
 const val FREE_FIRE_PKG = "com.dts.freefireth"
 const val FREE_FIRE_MAX_PKG = "com.dts.freefiremax"
 
+enum class OemGameBooster(val displayName: String, val packageName: String) {
+    SAMSUNG("Samsung Game Booster / Gaming Hub", "com.samsung.android.game.gamehome"),
+    XIAOMI("Xiaomi / POCO Game Turbo", "com.miui.securitycenter"),
+    MOTOROLA("Motorola Gametime", "com.motorola.gamemode")
+}
+
 enum class PlayStylePreset(
     val title: String,
     val subtitle: String,
-    val recommendedDpi: Int,
+    val recommendedSmallestWidthDp: Int,
     val pointerSpeed: Int,
     val animationScale: Float,
     val longPressMs: Int,
@@ -22,7 +28,7 @@ enum class PlayStylePreset(
     CAPA_RUSH(
         title = "Capa Fácil / Rush",
         subtitle = "Arrasto leve para subir capa rápido em curta e média distância",
-        recommendedDpi = 560,
+        recommendedSmallestWidthDp = 560,
         pointerSpeed = 7,
         animationScale = 0.0f,
         longPressMs = 200,
@@ -40,8 +46,8 @@ enum class PlayStylePreset(
     ),
     X1_COMPETITIVO(
         title = "X1 / 4v4 Competitivo",
-        subtitle = "DPI alta com zero animação e resposta máxima de toque",
-        recommendedDpi = 640,
+        subtitle = "Menor Largura alta com zero animação e resposta máxima de toque",
+        recommendedSmallestWidthDp = 640,
         pointerSpeed = 7,
         animationScale = 0.0f,
         longPressMs = 200,
@@ -60,7 +66,7 @@ enum class PlayStylePreset(
     PRECISAO_LONGA(
         title = "Precisão / Mira Controlada",
         subtitle = "Menos tremida na mira 4x e controle firme em trocação longa",
-        recommendedDpi = 480,
+        recommendedSmallestWidthDp = 480,
         pointerSpeed = 5,
         animationScale = 0.5f,
         longPressMs = 250,
@@ -79,7 +85,7 @@ enum class PlayStylePreset(
     BALANCEADO_BATERIA(
         title = "Balanceado / Sem Aquecer",
         subtitle = "Fluidez limpa com brilho controlado para sessões longas",
-        recommendedDpi = 500,
+        recommendedSmallestWidthDp = 500,
         pointerSpeed = 6,
         animationScale = 0.5f,
         longPressMs = 250,
@@ -121,7 +127,8 @@ data class BoostConfig(
 
     // Layer 2: Shizuku / ADB system tweaks
     val enableDpi: Boolean = true,
-    val targetDpi: Int = 560,
+    /** Target Menor Largura (smallestScreenWidthDp), converted inversely to `wm density`. */
+    val targetSmallestWidthDp: Int = 560,
     val enablePointerSpeed: Boolean = true,
     val pointerSpeed: Int = 7,
     val enableAnimations: Boolean = true,
@@ -169,6 +176,7 @@ data class SystemSnapshot(
     val originalAutoRotate: Int = 1,
 
     // Exact Layer 2 original values
+    val originalScreenSmallestPx: Int = 1080,
     val originalPhysicalDpi: Int = 420,
     val originalOverrideDpi: String = SETTING_UNSET_SENTINEL,
     val originalPointerSpeed: String = SETTING_UNSET_SENTINEL,
