@@ -52,6 +52,8 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
     private val _permissions = MutableStateFlow(PermissionStatus())
     val permissions: StateFlow<PermissionStatus> = _permissions.asStateFlow()
 
+    val shizukuError: StateFlow<String?> = shizukuManager.lastError
+
     private val _installedOemBooster = MutableStateFlow<OemGameBooster?>(null)
     val installedOemBooster: StateFlow<OemGameBooster?> = _installedOemBooster.asStateFlow()
 
@@ -73,6 +75,7 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
             Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         } catch (_: Throwable) {
         }
+        shizukuManager.onStateChanged = { refreshPermissions() }
         shizukuManager.bindServiceIfReady()
         refreshPermissions()
         _installedOemBooster.value = detectInstalledOemBooster()
@@ -82,6 +85,11 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
                 refreshPermissions()
             }
         }
+    }
+
+    fun handleShizukuAction() {
+        shizukuManager.connectOrRequestPermission()
+        refreshPermissions()
     }
 
     fun refreshPermissions() {
@@ -222,7 +230,7 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
             Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         } catch (_: Throwable) {
         }
-        shizukuManager.unbindService()
+        shizukuManager.release()
         super.onCleared()
     }
 }

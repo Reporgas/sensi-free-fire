@@ -94,6 +94,7 @@ fun SynapseSensiFFRoot(viewModel: SensiViewModel) {
     val config by viewModel.config.collectAsState()
     val preset by viewModel.selectedPreset.collectAsState()
     val permissions by viewModel.permissions.collectAsState()
+    val shizukuError by viewModel.shizukuError.collectAsState()
     val oemBooster by viewModel.installedOemBooster.collectAsState()
     val report by viewModel.lastReport.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
@@ -172,9 +173,10 @@ fun SynapseSensiFFRoot(viewModel: SensiViewModel) {
                     preset = preset,
                     config = config,
                     permissions = permissions,
+                    shizukuError = shizukuError,
                     oemBooster = oemBooster,
                     onLaunchOemBooster = { viewModel.launchOemBooster(it) },
-                    onRequestShizuku = { viewModel.shizukuManager.requestPermission() },
+                    onRequestShizuku = { viewModel.handleShizukuAction() },
                     onRefresh = viewModel::refreshPermissions
                 )
             }
@@ -537,6 +539,7 @@ private fun SensiAndPermissionsTab(
     preset: PlayStylePreset,
     config: BoostConfig,
     permissions: PermissionStatus,
+    shizukuError: String?,
     oemBooster: OemGameBooster?,
     onLaunchOemBooster: (OemGameBooster) -> Unit,
     onRequestShizuku: () -> Unit,
@@ -684,13 +687,14 @@ private fun SensiAndPermissionsTab(
 
         PermissionRowCard(
             title = "Shizuku (Menor Largura, Ponteiro, Animações, Hz)",
-            description = when {
-                permissions.shizukuServiceBound -> "Conectado e pronto para ajustes avançados sem Root"
-                permissions.shizukuRunning -> "Shizuku rodando — toque para autorizar o SynapseSensiFF"
-                permissions.shizukuInstalled -> "Abra o app Shizuku e inicie via Depuração Wi-Fi"
-                else -> "Instale o Shizuku na Play Store para liberar Menor Largura e ajustes avançados"
+            description = buildString {
+                append("Binder: ${if (permissions.shizukuRunning) "OK" else "OFF"}")
+                append(" • Permissão: ${if (permissions.shizukuGranted) "OK" else "Pendente"}")
+                append(" • Serviço: ${if (permissions.shizukuServiceBound) "Conectado" else "Desconectado"}")
+                if (shizukuError != null) append("\n$shizukuError")
             },
             granted = permissions.shizukuServiceBound,
+            actionLabel = if (permissions.shizukuRunning && !permissions.shizukuServiceBound) "Conectar" else "Ativar",
             onAction = onRequestShizuku
         )
 
@@ -768,6 +772,7 @@ private fun PermissionRowCard(
     title: String,
     description: String,
     granted: Boolean,
+    actionLabel: String = "Ativar",
     onAction: () -> Unit
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = SurfaceCard), shape = RoundedCornerShape(14.dp)) {
@@ -789,7 +794,7 @@ private fun PermissionRowCard(
             }
             if (!granted) {
                 OutlinedButton(onClick = onAction) {
-                    Text("Ativar", fontSize = 12.sp)
+                    Text(actionLabel, fontSize = 12.sp)
                 }
             }
         }
