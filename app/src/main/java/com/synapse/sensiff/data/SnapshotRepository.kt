@@ -22,11 +22,9 @@ private val Context.sensiDataStore: DataStore<Preferences> by preferencesDataSto
 class SnapshotRepository(private val context: Context) {
 
     private object Keys {
-        // Snapshot status
         val IS_ACTIVE = booleanPreferencesKey("snap_is_active")
         val CAPTURED_AT = longPreferencesKey("snap_captured_at")
 
-        // Modified flags
         val MOD_BRIGHTNESS = booleanPreferencesKey("mod_brightness")
         val MOD_TIMEOUT = booleanPreferencesKey("mod_timeout")
         val MOD_DND = booleanPreferencesKey("mod_dnd")
@@ -39,7 +37,6 @@ class SnapshotRepository(private val context: Context) {
         val MOD_LONG_PRESS = booleanPreferencesKey("mod_long_press")
         val MOD_GAME_MODE = booleanPreferencesKey("mod_game_mode")
 
-        // Layer 1 original values
         val ORIG_BRIGHTNESS = intPreferencesKey("orig_brightness")
         val ORIG_BRIGHTNESS_MODE = intPreferencesKey("orig_brightness_mode")
         val ORIG_TIMEOUT = intPreferencesKey("orig_timeout")
@@ -49,7 +46,7 @@ class SnapshotRepository(private val context: Context) {
         val ORIG_NOTIF_VOL = intPreferencesKey("orig_notif_vol")
         val ORIG_ROTATE = intPreferencesKey("orig_rotate")
 
-        // Layer 2 original values
+        val ORIG_SCREEN_SMALLEST_PX = intPreferencesKey("orig_screen_smallest_px")
         val ORIG_PHYSICAL_DPI = intPreferencesKey("orig_physical_dpi")
         val ORIG_OVERRIDE_DPI = stringPreferencesKey("orig_override_dpi")
         val ORIG_POINTER = stringPreferencesKey("orig_pointer")
@@ -60,7 +57,6 @@ class SnapshotRepository(private val context: Context) {
         val ORIG_PEAK_HZ = stringPreferencesKey("orig_peak_hz")
         val ORIG_LONG_PRESS = stringPreferencesKey("orig_long_press")
 
-        // Saved user BoostConfig
         val CFG_BRIGHTNESS_EN = booleanPreferencesKey("cfg_brightness_en")
         val CFG_BRIGHTNESS_PCT = intPreferencesKey("cfg_brightness_pct")
         val CFG_TIMEOUT_EN = booleanPreferencesKey("cfg_timeout_en")
@@ -71,7 +67,7 @@ class SnapshotRepository(private val context: Context) {
         val CFG_MUTE_RING = booleanPreferencesKey("cfg_mute_ring")
         val CFG_LOCK_ROTATE = booleanPreferencesKey("cfg_lock_rotate")
         val CFG_DPI_EN = booleanPreferencesKey("cfg_dpi_en")
-        val CFG_DPI_VAL = intPreferencesKey("cfg_dpi_val")
+        val CFG_SMALLEST_WIDTH_DP = intPreferencesKey("cfg_smallest_width_dp")
         val CFG_POINTER_EN = booleanPreferencesKey("cfg_pointer_en")
         val CFG_POINTER_VAL = intPreferencesKey("cfg_pointer_val")
         val CFG_ANIM_EN = booleanPreferencesKey("cfg_anim_en")
@@ -108,6 +104,7 @@ class SnapshotRepository(private val context: Context) {
             originalRingVolume = prefs[Keys.ORIG_RING_VOL] ?: 5,
             originalNotificationVolume = prefs[Keys.ORIG_NOTIF_VOL] ?: 5,
             originalAutoRotate = prefs[Keys.ORIG_ROTATE] ?: 1,
+            originalScreenSmallestPx = prefs[Keys.ORIG_SCREEN_SMALLEST_PX] ?: 1080,
             originalPhysicalDpi = prefs[Keys.ORIG_PHYSICAL_DPI] ?: 420,
             originalOverrideDpi = prefs[Keys.ORIG_OVERRIDE_DPI] ?: SETTING_UNSET_SENTINEL,
             originalPointerSpeed = prefs[Keys.ORIG_POINTER] ?: SETTING_UNSET_SENTINEL,
@@ -132,7 +129,7 @@ class SnapshotRepository(private val context: Context) {
             muteRingAndNotifications = prefs[Keys.CFG_MUTE_RING] ?: true,
             lockAutoRotate = prefs[Keys.CFG_LOCK_ROTATE] ?: false,
             enableDpi = prefs[Keys.CFG_DPI_EN] ?: true,
-            targetDpi = prefs[Keys.CFG_DPI_VAL] ?: 560,
+            targetSmallestWidthDp = prefs[Keys.CFG_SMALLEST_WIDTH_DP] ?: 560,
             enablePointerSpeed = prefs[Keys.CFG_POINTER_EN] ?: true,
             pointerSpeed = prefs[Keys.CFG_POINTER_VAL] ?: 7,
             enableAnimations = prefs[Keys.CFG_ANIM_EN] ?: true,
@@ -176,6 +173,7 @@ class SnapshotRepository(private val context: Context) {
             prefs[Keys.ORIG_NOTIF_VOL] = snapshot.originalNotificationVolume
             prefs[Keys.ORIG_ROTATE] = snapshot.originalAutoRotate
 
+            prefs[Keys.ORIG_SCREEN_SMALLEST_PX] = snapshot.originalScreenSmallestPx
             prefs[Keys.ORIG_PHYSICAL_DPI] = snapshot.originalPhysicalDpi
             prefs[Keys.ORIG_OVERRIDE_DPI] = snapshot.originalOverrideDpi
             prefs[Keys.ORIG_POINTER] = snapshot.originalPointerSpeed
@@ -217,7 +215,7 @@ class SnapshotRepository(private val context: Context) {
             prefs[Keys.CFG_MUTE_RING] = config.muteRingAndNotifications
             prefs[Keys.CFG_LOCK_ROTATE] = config.lockAutoRotate
             prefs[Keys.CFG_DPI_EN] = config.enableDpi
-            prefs[Keys.CFG_DPI_VAL] = config.targetDpi
+            prefs[Keys.CFG_SMALLEST_WIDTH_DP] = config.targetSmallestWidthDp
             prefs[Keys.CFG_POINTER_EN] = config.enablePointerSpeed
             prefs[Keys.CFG_POINTER_VAL] = config.pointerSpeed
             prefs[Keys.CFG_ANIM_EN] = config.enableAnimations
