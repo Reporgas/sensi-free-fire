@@ -23,7 +23,8 @@ import kotlin.math.roundToInt
  * 1) Captures an immutable exact snapshot of the device BEFORE touching any setting.
  * 2) Applies Layer 1 (Native Android) and Layer 2 (Shizuku/ADB) Free Fire optimizations,
  *    converting Free Fire's "Menor Largura (dp)" accurately into `wm density`.
- * 3) Restores ONLY the modified settings back to their EXACT pre-boost values on Reverse.
+ * 3) Restores ONLY the modified settings back to their EXACT pre-boost values on Reverse,
+ *    tracking partial restores safely so already-restored settings are never overwritten twice.
  */
 class SystemTweakEngine(
     private val context: Context,
@@ -100,6 +101,28 @@ class SystemTweakEngine(
             }
         }
 
+        // Apply audio BEFORE enabling DND so DND never blocks ring/notification volume adjustments
+        if (config.enableAudioBoost) {
+            try {
+                val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val targetMusic = ((config.mediaVolumePercent.coerceIn(0, 100) / 100f) * maxMusic).roundToInt()
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
+                if (config.muteRingAndNotifications && notificationManager.isNotificationPolicyAccessGranted) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
+                    audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+                }
+                snapshot = snapshot.copy(modifiedAudio = true)
+                val muteLabel = if (config.muteRingAndNotifications && notificationManager.isNotificationPolicyAccessGranted) {
+                    " (toques silenciados)"
+                } else {
+                    ""
+                }
+                applied.add("Áudio de jogo em ${config.mediaVolumePercent}%$muteLabel")
+            } catch (_: Exception) {
+                warnings.add("Ajuste de áudio bloqueado pelo sistema (verifique Não Perturbe)")
+            }
+        }
+
         if (config.enableDnd) {
             if (notificationManager.isNotificationPolicyAccessGranted) {
                 try {
@@ -111,22 +134,6 @@ class SystemTweakEngine(
                 }
             } else {
                 warnings.add("Permissão 'Não Perturbe' pendente")
-            }
-        }
-
-        if (config.enableAudioBoost) {
-            try {
-                val maxMusic = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                val targetMusic = ((config.mediaVolumePercent.coerceIn(0, 100) / 100f) * maxMusic).roundToInt()
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
-                if (config.muteRingAndNotifications) {
-                    audioManager.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
-                    audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
-                }
-                snapshot = snapshot.copy(modifiedAudio = true)
-                applied.add("Áudio de jogo em ${config.mediaVolumePercent}%${if (config.muteRingAndNotifications) " (toques silenciados)" else ""}")
-            } catch (_: Exception) {
-                warnings.add("Ajuste de áudio bloqueado pelo sistema (verifique Não Perturbe)")
             }
         }
 
@@ -232,11 +239,12 @@ class SystemTweakEngine(
     }
 
     /**
-     * Exact REVERSE: Restores ONLY the settings modified by SynapseSensiFF back to the exact values
-     * captured right before the user clicked "Ativar Modo Sensi". Never performs a factory reset.
+     * Exact REVERSE: Restores ONLY the settings currently marked as modified back to their exact
+     * pre-boost values. Clears each flag individually on success so partial restores (e.g., on boot
+     * before Shizuku reconnects) never overwrite Layer 1 settings a second time.
      */
     suspend fun reverseToSnapshot(): OperationReport = withContext(Dispatchers.IO) {
-        val snapshot = repository.getSnapshot()
+        var snapshot = repository.getSnapshot()
         if (!snapshot.isActive) {
             return@withContext OperationReport(
                 success = false,
@@ -250,6 +258,35 @@ class SystemTweakEngine(
         val canWrite = Settings.System.canWrite(context)
 
         // ---------------- RESTORE LAYER 1 ----------------
+        // Restore DND FIRST so it never blocks unmuting STREAM_RING / STREAM_NOTIFICATION
+        if (snapshot.modifiedDnd) {
+            if (notificationManager.isNotificationPolicyAccessGranted) {
+                try {
+                    notificationManager.setInterruptionFilter(snapshot.originalDndFilter)
+                    snapshot = snapshot.copy(modifiedDnd = false)
+                    restored.add("Modo Não Perturbe devolvido ao estado anterior")
+                } catch (_: Exception) {
+                    warnings.add("Falha ao restaurar Não Perturbe")
+                }
+            } else {
+                warnings.add("Permissão Não Perturbe ausente para restaurar filtro")
+            }
+        }
+
+        if (snapshot.modifiedAudio) {
+            try {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, snapshot.originalMusicVolume, 0)
+                if (notificationManager.isNotificationPolicyAccessGranted) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_RING, snapshot.originalRingVolume, 0)
+                    audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, snapshot.originalNotificationVolume, 0)
+                }
+                snapshot = snapshot.copy(modifiedAudio = false)
+                restored.add("Volumes de mídia, toque e notificação restaurados")
+            } catch (_: Exception) {
+                warnings.add("Falha ao restaurar volumes")
+            }
+        }
+
         if (snapshot.modifiedBrightness && canWrite) {
             try {
                 Settings.System.putInt(
@@ -262,6 +299,7 @@ class SystemTweakEngine(
                     Settings.System.SCREEN_BRIGHTNESS,
                     snapshot.originalBrightness
                 )
+                snapshot = snapshot.copy(modifiedBrightness = false)
                 restored.add("Brilho e modo automático devolvidos ao estado exato anterior")
             } catch (_: Exception) {
                 warnings.add("Falha ao restaurar brilho")
@@ -275,6 +313,7 @@ class SystemTweakEngine(
                     Settings.System.SCREEN_OFF_TIMEOUT,
                     snapshot.originalScreenTimeoutMs
                 )
+                snapshot = snapshot.copy(modifiedScreenTimeout = false)
                 restored.add("Tempo de tela restaurado (${snapshot.originalScreenTimeoutMs / 1000}s)")
             } catch (_: Exception) {
                 warnings.add("Falha ao restaurar tempo de tela")
@@ -288,29 +327,10 @@ class SystemTweakEngine(
                     Settings.System.ACCELEROMETER_ROTATION,
                     snapshot.originalAutoRotate
                 )
+                snapshot = snapshot.copy(modifiedAutoRotate = false)
                 restored.add("Rotação automática restaurada")
             } catch (_: Exception) {
                 warnings.add("Falha ao restaurar rotação")
-            }
-        }
-
-        if (snapshot.modifiedDnd && notificationManager.isNotificationPolicyAccessGranted) {
-            try {
-                notificationManager.setInterruptionFilter(snapshot.originalDndFilter)
-                restored.add("Modo Não Perturbe devolvido ao estado anterior")
-            } catch (_: Exception) {
-                warnings.add("Falha ao restaurar Não Perturbe")
-            }
-        }
-
-        if (snapshot.modifiedAudio) {
-            try {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, snapshot.originalMusicVolume, 0)
-                audioManager.setStreamVolume(AudioManager.STREAM_RING, snapshot.originalRingVolume, 0)
-                audioManager.setStreamVolume(AudioManager.STREAM_NOTIFICATION, snapshot.originalNotificationVolume, 0)
-                restored.add("Volumes de mídia, toque e notificação restaurados")
-            } catch (_: Exception) {
-                warnings.add("Falha ao restaurar volumes")
             }
         }
 
@@ -319,15 +339,22 @@ class SystemTweakEngine(
 
         if (snapshot.modifiedDpi) {
             if (shizukuReady) {
-                if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
+                val res = if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
                     shizuku.runShell("wm density reset")
-                    val origDp = densityDpiToSmallestWidthDp(snapshot.originalScreenSmallestPx, snapshot.originalPhysicalDpi)
-                    restored.add("Menor Largura restaurada para o padrão anterior (~${origDp} dp / ${snapshot.originalPhysicalDpi} dpi)")
                 } else {
                     shizuku.runShell("wm density ${snapshot.originalOverrideDpi}")
-                    val origCustomDpi = snapshot.originalOverrideDpi.toIntOrNull() ?: snapshot.originalPhysicalDpi
-                    val origDp = densityDpiToSmallestWidthDp(snapshot.originalScreenSmallestPx, origCustomDpi)
-                    restored.add("Menor Largura restaurada para sua configuração customizada anterior (~${origDp} dp / ${snapshot.originalOverrideDpi} dpi)")
+                }
+                if (res != null) {
+                    snapshot = snapshot.copy(modifiedDpi = false)
+                    val restoredDpiVal = if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
+                        snapshot.originalPhysicalDpi
+                    } else {
+                        snapshot.originalOverrideDpi.toIntOrNull() ?: snapshot.originalPhysicalDpi
+                    }
+                    val origDp = densityDpiToSmallestWidthDp(snapshot.originalScreenSmallestPx, restoredDpiVal)
+                    restored.add("Menor Largura restaurada (~${origDp} dp / ${restoredDpiVal} dpi)")
+                } else {
+                    warnings.add("Falha ao executar comando de restauração da Menor Largura")
                 }
             } else {
                 warnings.add("Shizuku desconectado: reconecte para restaurar a Menor Largura anterior")
@@ -335,42 +362,60 @@ class SystemTweakEngine(
         }
 
         if (snapshot.modifiedPointerSpeed && shizukuReady) {
-            restoreShellSetting("system", "pointer_speed", snapshot.originalPointerSpeed)
-            restored.add("Velocidade do ponteiro restaurada")
+            if (restoreShellSetting("system", "pointer_speed", snapshot.originalPointerSpeed)) {
+                snapshot = snapshot.copy(modifiedPointerSpeed = false)
+                restored.add("Velocidade do ponteiro restaurada")
+            }
         }
 
         if (snapshot.modifiedAnimations && shizukuReady) {
-            restoreShellSetting("global", "window_animation_scale", snapshot.originalWindowAnimScale)
-            restoreShellSetting("global", "transition_animation_scale", snapshot.originalTransitionAnimScale)
-            restoreShellSetting("global", "animator_duration_scale", snapshot.originalAnimatorDurationScale)
-            restored.add("Escalas de animação devolvidas exatamente ao padrão anterior")
+            val r1 = restoreShellSetting("global", "window_animation_scale", snapshot.originalWindowAnimScale)
+            val r2 = restoreShellSetting("global", "transition_animation_scale", snapshot.originalTransitionAnimScale)
+            val r3 = restoreShellSetting("global", "animator_duration_scale", snapshot.originalAnimatorDurationScale)
+            if (r1 && r2 && r3) {
+                snapshot = snapshot.copy(modifiedAnimations = false)
+                restored.add("Escalas de animação devolvidas exatamente ao padrão anterior")
+            }
         }
 
         if (snapshot.modifiedRefreshRate && shizukuReady) {
-            restoreShellSetting("system", "min_refresh_rate", snapshot.originalMinRefreshRate)
-            restoreShellSetting("system", "peak_refresh_rate", snapshot.originalPeakRefreshRate)
-            restored.add("Taxa de atualização da tela restaurada")
+            val r1 = restoreShellSetting("system", "min_refresh_rate", snapshot.originalMinRefreshRate)
+            val r2 = restoreShellSetting("system", "peak_refresh_rate", snapshot.originalPeakRefreshRate)
+            if (r1 && r2) {
+                snapshot = snapshot.copy(modifiedRefreshRate = false)
+                restored.add("Taxa de atualização da tela restaurada")
+            }
         }
 
         if (snapshot.modifiedLongPress && shizukuReady) {
-            restoreShellSetting("secure", "long_press_timeout", snapshot.originalLongPressTimeout)
-            restored.add("Atraso ao manter pressionado restaurado")
+            if (restoreShellSetting("secure", "long_press_timeout", snapshot.originalLongPressTimeout)) {
+                snapshot = snapshot.copy(modifiedLongPress = false)
+                restored.add("Atraso ao manter pressionado restaurado")
+            }
         }
 
         if (snapshot.modifiedGameMode && shizukuReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             shizuku.runShell("cmd game mode standard $FREE_FIRE_PKG")
             shizuku.runShell("cmd game mode standard $FREE_FIRE_MAX_PKG")
+            snapshot = snapshot.copy(modifiedGameMode = false)
             restored.add("Android Game Mode devolvido ao modo padrão")
         }
 
-        val blockedDpiRestore = snapshot.modifiedDpi && !shizukuReady
-        if (!blockedDpiRestore) {
+        val stillPending = snapshot.hasAnyPendingRestore()
+        if (!stillPending) {
             repository.clearActiveSnapshot()
+        } else {
+            // Save partially-cleared snapshot so already-restored items are not touched again
+            repository.saveSnapshot(snapshot.copy(isActive = true))
         }
 
         OperationReport(
-            success = !blockedDpiRestore,
-            title = if (!blockedDpiRestore) "Reverse concluído: tudo voltou exatamente como estava" else "Reverse parcial (reconecte o Shizuku para restaurar a Menor Largura)",
+            success = !stillPending,
+            title = if (!stillPending) {
+                "Reverse concluído: tudo voltou exatamente como estava"
+            } else {
+                "Reverse parcial (reconecte o Shizuku para concluir a restauração)"
+            },
             details = restored,
             warnings = warnings
         )
@@ -458,23 +503,19 @@ class SystemTweakEngine(
         }
     }
 
-    private suspend fun restoreShellSetting(namespace: String, key: String, originalValue: String) {
-        if (originalValue == SETTING_UNSET_SENTINEL) {
-            shizuku.runShell("settings delete $namespace $key")
+    private suspend fun restoreShellSetting(namespace: String, key: String, originalValue: String): Boolean {
+        val cmd = if (originalValue == SETTING_UNSET_SENTINEL) {
+            "settings delete $namespace $key"
         } else {
-            shizuku.runShell("settings put $namespace $key $originalValue")
+            "settings put $namespace $key $originalValue"
         }
+        return shizuku.runShell(cmd) != null
     }
 
     companion object {
         const val MIN_SAFE_DENSITY_DPI = 160
         const val MAX_SAFE_DENSITY_DPI = 640
 
-        /**
-         * Converts Free Fire "Menor Largura (dp)" (smallestScreenWidthDp) into the inverse
-         * Android `wm density` DPI value, clamped to safe bounds so the screen stays usable.
-         * Example: 1080px screen + 600dp target -> (1080 * 160) / 600 = 288 dpi.
-         */
         fun smallestWidthDpToDensityDpi(smallestWidthPx: Int, targetSmallestWidthDp: Int): Int {
             val safePx = smallestWidthPx.coerceAtLeast(360)
             val safeDp = targetSmallestWidthDp.coerceIn(320, 960)
@@ -482,21 +523,12 @@ class SystemTweakEngine(
                 .coerceIn(MIN_SAFE_DENSITY_DPI, MAX_SAFE_DENSITY_DPI)
         }
 
-        /**
-         * Converts an Android `wm density` DPI value back into Menor Largura (dp).
-         */
         fun densityDpiToSmallestWidthDp(smallestWidthPx: Int, densityDpi: Int): Int {
             val safePx = smallestWidthPx.coerceAtLeast(360)
             val safeDpi = densityDpi.coerceAtLeast(120)
             return ((safePx * 160f) / safeDpi).roundToInt()
         }
 
-        /**
-         * Parses `wm size` output such as:
-         * "Physical size: 1080x2400"
-         * "Override size: 1080x2400"
-         * Returns the smaller side in pixels (portrait width).
-         */
         fun parseWmSizeSmallestPx(output: String, fallbackPx: Int): Int {
             var resolved = fallbackPx
             output.lines().forEach { line ->
@@ -517,11 +549,6 @@ class SystemTweakEngine(
             return resolved
         }
 
-        /**
-         * Parses `wm density` output such as:
-         * "Physical density: 420"
-         * "Override density: 320"
-         */
         fun parseWmDensity(output: String, fallbackPhysical: Int): Pair<Int, String> {
             var physical = fallbackPhysical
             var overrideVal = SETTING_UNSET_SENTINEL
