@@ -186,7 +186,15 @@ data class SystemSnapshot(
     val originalMinRefreshRate: String = SETTING_UNSET_SENTINEL,
     val originalPeakRefreshRate: String = SETTING_UNSET_SENTINEL,
     val originalLongPressTimeout: String = SETTING_UNSET_SENTINEL
-)
+) {
+    fun hasAnyPendingLayer2Restore(): Boolean =
+        modifiedDpi || modifiedPointerSpeed || modifiedAnimations ||
+            modifiedRefreshRate || modifiedLongPress || modifiedGameMode
+
+    fun hasAnyPendingRestore(): Boolean =
+        modifiedBrightness || modifiedScreenTimeout || modifiedDnd ||
+            modifiedAudio || modifiedAutoRotate || hasAnyPendingLayer2Restore()
+}
 
 data class PermissionStatus(
     val canWriteSettings: Boolean = false,
