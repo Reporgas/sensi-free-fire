@@ -1,8 +1,12 @@
 package com.synapse.sensiff.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -23,9 +27,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
@@ -56,11 +62,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.synapse.sensiff.engine.SystemTweakEngine
 import com.synapse.sensiff.model.BoostConfig
+import com.synapse.sensiff.model.OemGameBooster
 import com.synapse.sensiff.model.OperationReport
 import com.synapse.sensiff.model.PermissionStatus
 import com.synapse.sensiff.model.PlayStylePreset
@@ -75,6 +84,7 @@ import com.synapse.sensiff.ui.theme.SurfaceCard
 import com.synapse.sensiff.ui.theme.SurfaceElevated
 import com.synapse.sensiff.ui.theme.TextPrimary
 import com.synapse.sensiff.ui.theme.TextSecondary
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -84,6 +94,7 @@ fun SynapseSensiFFRoot(viewModel: SensiViewModel) {
     val config by viewModel.config.collectAsState()
     val preset by viewModel.selectedPreset.collectAsState()
     val permissions by viewModel.permissions.collectAsState()
+    val oemBooster by viewModel.installedOemBooster.collectAsState()
     val report by viewModel.lastReport.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
 
@@ -159,7 +170,10 @@ fun SynapseSensiFFRoot(viewModel: SensiViewModel) {
                 )
                 2 -> SensiAndPermissionsTab(
                     preset = preset,
+                    config = config,
                     permissions = permissions,
+                    oemBooster = oemBooster,
+                    onLaunchOemBooster = { viewModel.launchOemBooster(it) },
                     onRequestShizuku = { viewModel.shizukuManager.requestPermission() },
                     onRefresh = viewModel::refreshPermissions
                 )
@@ -188,7 +202,6 @@ private fun DashboardTab(
     ) {
         Spacer(Modifier.height(4.dp))
 
-        // Main Status & Action Card
         Card(
             colors = CardDefaults.cardColors(containerColor = SurfaceCard),
             border = BorderStroke(1.dp, if (snapshot.isActive) ReverseEmerald else AccentFlame.copy(alpha = 0.5f)),
@@ -285,12 +298,10 @@ private fun DashboardTab(
             }
         }
 
-        // Snapshot Diff Card (visible whenever Sensi Mode is active)
         if (snapshot.isActive) {
             SnapshotDiffCard(snapshot = snapshot, config = config)
         }
 
-        // Presets Section
         Text("Perfis Prontos de Sensi", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextPrimary)
         PlayStylePreset.entries.forEach { preset ->
             val isSelected = preset == selectedPreset
@@ -310,7 +321,7 @@ private fun DashboardTab(
                     ) {
                         Text(preset.title, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 15.sp)
                         Text(
-                            text = "DPI ${preset.recommendedDpi} • ${preset.targetRefreshHz}Hz",
+                            text = "${preset.recommendedSmallestWidthDp} dp • ${preset.targetRefreshHz}Hz",
                             color = AccentCyan,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
@@ -321,7 +332,6 @@ private fun DashboardTab(
             }
         }
 
-        // Last operation report
         if (report != null) {
             ReportCard(report)
         }
@@ -332,10 +342,19 @@ private fun DashboardTab(
 
 @Composable
 private fun SnapshotDiffCard(snapshot: SystemSnapshot, config: BoostConfig) {
-    val origDpiLabel = if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
-        "${snapshot.originalPhysicalDpi} (padrão do aparelho)"
+    val origDensity = if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
+        snapshot.originalPhysicalDpi
     } else {
-        "${snapshot.originalOverrideDpi} (sua DPI customizada)"
+        snapshot.originalOverrideDpi.toIntOrNull() ?: snapshot.originalPhysicalDpi
+    }
+    val origSmallestWidthDp = SystemTweakEngine.densityDpiToSmallestWidthDp(
+        smallestWidthPx = snapshot.originalScreenSmallestPx,
+        densityDpi = origDensity
+    )
+    val origDpiLabel = if (snapshot.originalOverrideDpi == SETTING_UNSET_SENTINEL) {
+        "${origSmallestWidthDp} dp (padrão)"
+    } else {
+        "${origSmallestWidthDp} dp (custom)"
     }
     val origAnimLabel = if (snapshot.originalWindowAnimScale == SETTING_UNSET_SENTINEL) "padrão" else "${snapshot.originalWindowAnimScale}x"
     val origPointerLabel = if (snapshot.originalPointerSpeed == SETTING_UNSET_SENTINEL) "padrão" else snapshot.originalPointerSpeed
@@ -353,7 +372,7 @@ private fun SnapshotDiffCard(snapshot: SystemSnapshot, config: BoostConfig) {
                 fontSize = 14.sp
             )
             if (snapshot.modifiedDpi) {
-                DiffRow("DPI", origDpiLabel, "${config.targetDpi}")
+                DiffRow("Menor Largura", origDpiLabel, "${config.targetSmallestWidthDp} dp")
             }
             if (snapshot.modifiedBrightness) {
                 val origPct = ((snapshot.originalBrightness / 255f) * 100f).roundToInt()
@@ -393,6 +412,13 @@ private fun DeviceTweaksTab(
     shizukuReady: Boolean,
     onUpdateConfig: (BoostConfig) -> Unit
 ) {
+    val dm = LocalContext.current.resources.displayMetrics
+    val smallestPx = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(360)
+    val equivalentDensity = SystemTweakEngine.smallestWidthDpToDensityDpi(
+        smallestWidthPx = smallestPx,
+        targetSmallestWidthDp = config.targetSmallestWidthDp
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -452,13 +478,13 @@ private fun DeviceTweaksTab(
         )
 
         ToggleSliderCard(
-            title = "DPI (Menor Largura Segura)",
-            subtitle = "Valor alvo: ${config.targetDpi} (limite seguro 320–960, restaura sua DPI anterior exata)",
+            title = "Menor Largura / DPI do Free Fire (dp)",
+            subtitle = "Alvo: ${config.targetSmallestWidthDp} dp  •  wm density equivalente: $equivalentDensity dpi",
             checked = config.enableDpi,
             onCheckedChange = { onUpdateConfig(config.copy(enableDpi = it)) },
-            value = config.targetDpi.toFloat(),
+            value = config.targetSmallestWidthDp.toFloat(),
             valueRange = 360f..860f,
-            onValueChange = { onUpdateConfig(config.copy(targetDpi = (it / 10f).roundToInt() * 10)) }
+            onValueChange = { onUpdateConfig(config.copy(targetSmallestWidthDp = (it / 10f).roundToInt() * 10)) }
         )
 
         ToggleSliderCard(
@@ -509,11 +535,16 @@ private fun DeviceTweaksTab(
 @Composable
 private fun SensiAndPermissionsTab(
     preset: PlayStylePreset,
+    config: BoostConfig,
     permissions: PermissionStatus,
+    oemBooster: OemGameBooster?,
+    onLaunchOemBooster: (OemGameBooster) -> Unit,
     onRequestShizuku: () -> Unit,
     onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val dm = context.resources.displayMetrics
     val sensi = preset.inGameSensi
 
     Column(
@@ -524,7 +555,7 @@ private fun SensiAndPermissionsTab(
     ) {
         Spacer(Modifier.height(4.dp))
 
-        // In-Game Sensitivity Recommendation Card
+        // In-Game Sensitivity Recommendation + Copy Button + Real Screen Info
         Card(
             colors = CardDefaults.cardColors(containerColor = SurfaceCard),
             border = BorderStroke(1.dp, AccentFlame.copy(alpha = 0.5f)),
@@ -537,6 +568,11 @@ private fun SensiAndPermissionsTab(
                     color = AccentFlame,
                     fontSize = 15.sp
                 )
+                Text(
+                    text = "Tela detectada: ${dm.widthPixels}x${dm.heightPixels} px • Menor Largura atual: ${configuration.smallestScreenWidthDp} dp",
+                    color = AccentCyan,
+                    fontSize = 12.sp
+                )
                 SensiRow("Geral", "${sensi.geral}")
                 SensiRow("Ponto Vermelho", "${sensi.pontoVermelho}")
                 SensiRow("Mira 2x", "${sensi.mira2x}")
@@ -544,6 +580,60 @@ private fun SensiAndPermissionsTab(
                 SensiRow("Mira AWM", "${sensi.awm}")
                 SensiRow("Olhadinha", "${sensi.olhadinha}")
                 SensiRow("Botão de Atirar", "${sensi.fireButtonSize}%")
+                SensiRow("Menor Largura (Alvo)", "${config.targetSmallestWidthDp} dp")
+
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = {
+                        val textToCopy = buildString {
+                            appendLine("SynapseSensiFF — ${preset.title}")
+                            appendLine("Geral: ${sensi.geral}")
+                            appendLine("Ponto Vermelho: ${sensi.pontoVermelho}")
+                            appendLine("Mira 2x: ${sensi.mira2x}")
+                            appendLine("Mira 4x: ${sensi.mira4x}")
+                            appendLine("Mira AWM: ${sensi.awm}")
+                            appendLine("Olhadinha: ${sensi.olhadinha}")
+                            appendLine("Botão de Atirar: ${sensi.fireButtonSize}%")
+                            append("Menor Largura (DPI): ${config.targetSmallestWidthDp} dp")
+                        }
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("SynapseSensiFF", textToCopy))
+                        Toast.makeText(context, "Sensi copiada para a área de transferência!", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentFlame),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("COPIAR SENSI", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // OEM Game Booster Shortcut (Samsung / Xiaomi / Motorola)
+        if (oemBooster != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceElevated),
+                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Speed, contentDescription = null, tint = AccentCyan)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(oemBooster.displayName, fontWeight = FontWeight.SemiBold, color = TextPrimary, fontSize = 14.sp)
+                        Text("Otimizador nativo da marca detectado", color = TextSecondary, fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = { onLaunchOemBooster(oemBooster) }) {
+                        Text("Abrir", fontSize = 12.sp)
+                    }
+                }
             }
         }
 
@@ -593,12 +683,12 @@ private fun SensiAndPermissionsTab(
         )
 
         PermissionRowCard(
-            title = "Shizuku (DPI, Ponteiro, Animações, Hz)",
+            title = "Shizuku (Menor Largura, Ponteiro, Animações, Hz)",
             description = when {
                 permissions.shizukuServiceBound -> "Conectado e pronto para ajustes avançados sem Root"
                 permissions.shizukuRunning -> "Shizuku rodando — toque para autorizar o SynapseSensiFF"
                 permissions.shizukuInstalled -> "Abra o app Shizuku e inicie via Depuração Wi-Fi"
-                else -> "Instale o Shizuku na Play Store para liberar DPI e ajustes avançados"
+                else -> "Instale o Shizuku na Play Store para liberar Menor Largura e ajustes avançados"
             },
             granted = permissions.shizukuServiceBound,
             onAction = onRequestShizuku

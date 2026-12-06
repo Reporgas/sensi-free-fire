@@ -18,6 +18,7 @@ import com.synapse.sensiff.engine.SystemTweakEngine
 import com.synapse.sensiff.model.BoostConfig
 import com.synapse.sensiff.model.FREE_FIRE_MAX_PKG
 import com.synapse.sensiff.model.FREE_FIRE_PKG
+import com.synapse.sensiff.model.OemGameBooster
 import com.synapse.sensiff.model.OperationReport
 import com.synapse.sensiff.model.PermissionStatus
 import com.synapse.sensiff.model.PlayStylePreset
@@ -51,6 +52,9 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
     private val _permissions = MutableStateFlow(PermissionStatus())
     val permissions: StateFlow<PermissionStatus> = _permissions.asStateFlow()
 
+    private val _installedOemBooster = MutableStateFlow<OemGameBooster?>(null)
+    val installedOemBooster: StateFlow<OemGameBooster?> = _installedOemBooster.asStateFlow()
+
     private val _lastReport = MutableStateFlow<OperationReport?>(null)
     val lastReport: StateFlow<OperationReport?> = _lastReport.asStateFlow()
 
@@ -71,6 +75,7 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
         }
         shizukuManager.bindServiceIfReady()
         refreshPermissions()
+        _installedOemBooster.value = detectInstalledOemBooster()
 
         viewModelScope.launch {
             shizukuManager.isBound.collect {
@@ -112,7 +117,7 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
     fun selectPreset(preset: PlayStylePreset) {
         _selectedPreset.value = preset
         val updated = config.value.copy(
-            targetDpi = preset.recommendedDpi,
+            targetSmallestWidthDp = preset.recommendedSmallestWidthDp,
             pointerSpeed = preset.pointerSpeed,
             animationScale = preset.animationScale,
             longPressTimeoutMs = preset.longPressMs,
@@ -154,6 +159,9 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isBusy.value = true
             try {
+                if (shizukuManager.isPermissionGranted() && !shizukuManager.isBound.value) {
+                    shizukuManager.awaitBind(timeoutMs = 2000L)
+                }
                 val report = engine.reverseToSnapshot()
                 _lastReport.value = report
                 if (report.success) {
@@ -174,6 +182,20 @@ class SensiViewModel(application: Application) : AndroidViewModel(application) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         appContext.startActivity(intent)
         return true
+    }
+
+    fun launchOemBooster(booster: OemGameBooster): Boolean {
+        val intent = appContext.packageManager.getLaunchIntentForPackage(booster.packageName) ?: return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        appContext.startActivity(intent)
+        return true
+    }
+
+    private fun detectInstalledOemBooster(): OemGameBooster? {
+        val pm = appContext.packageManager
+        return OemGameBooster.entries.firstOrNull { booster ->
+            pm.getLaunchIntentForPackage(booster.packageName) != null
+        }
     }
 
     private fun hasUsageStatsPermission(): Boolean {
