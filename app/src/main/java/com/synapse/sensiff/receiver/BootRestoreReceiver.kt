@@ -10,10 +10,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-/**
- * Safety net: if the device reboots or runs out of battery while Sensi Mode is active,
- * restores the exact saved snapshot automatically on boot.
- */
 class BootRestoreReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
@@ -25,8 +21,10 @@ class BootRestoreReceiver : BroadcastReceiver() {
                 val repo = SnapshotRepository(context.applicationContext)
                 if (repo.getSnapshot().isActive) {
                     val shizuku = ShizukuManager(context.applicationContext)
+                    shizuku.awaitBind(timeoutMs = 1500L)
                     val engine = SystemTweakEngine(context.applicationContext, repo, shizuku)
                     engine.reverseToSnapshot()
+                    shizuku.unbindService()
                 }
             } finally {
                 pendingResult.finish()
